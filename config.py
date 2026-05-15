@@ -48,7 +48,12 @@ DEDUP_SIMILARITY_THRESHOLD = 0.82
 # --- ChromaDB / Vector Store Settings ---
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./data/chromadb")
 CHROMA_COLLECTION_NAME = "published_articles"
-EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+
+# --- Embedding Settings ---
+# Using OpenAI embeddings (text-embedding-3-small) instead of local sentence-transformers
+# This eliminates the PyTorch/torchvision dependency and speeds up startup significantly
+EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "512"))
 
 # --- Output Settings ---
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "./output")

@@ -6,7 +6,7 @@ Two-layer dedup strategy:
   Layer 2 (SAME-DAY): Detect near-duplicate items within today's batch.
 
 ChromaDB persists to disk so history survives across daily runs.
-Uses sentence-transformers (all-MiniLM-L6-v2) for fast, free, local embeddings.
+Uses OpenAI text-embedding-3-small for fast, high-quality embeddings.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 
 import chromadb
-from sentence_transformers import SentenceTransformer
+from openai import OpenAI
 import numpy as np
 from numpy.linalg import norm
 
@@ -24,28 +24,57 @@ from config import (
     CHROMA_PERSIST_DIR,
     CHROMA_COLLECTION_NAME,
     EMBEDDING_MODEL_NAME,
+    EMBEDDING_DIMENSIONS,
+    OPENAI_API_KEY,
 )
 from state import NewsletterState
 
 logger = logging.getLogger(__name__)
 
-_embedding_model = None
+_openai_client = None
 _chroma_client = None
 
 
-def _get_embedding_model():
-    global _embedding_model
-    if _embedding_model is None:
-        logger.info(f"Loading embedding model: {EMBEDDING_MODEL_NAME}")
-        _embedding_model = SentenceTransformer(EMBEDDING_MODEL_NAME)
-    return _embedding_model
+def _get_openai_client():
+    global _openai_client
+    if _openai_client is None:
+        logger.info(f"Initializing OpenAI client for embeddings (model={EMBEDDING_MODEL_NAME})")
+        _openai_client = OpenAI(api_key=OPENAI_API_KEY)
+    return _openai_client
+
+
+def _get_embeddings(texts: list[str]) -> list[list[float]]:
+    """Get embeddings from OpenAI API. Handles batching automatically."""
+    client = _get_openai_client()
+    # OpenAI batch limit is 2048 texts; we'll never hit that with ~80 items
+    response = client.embeddings.create(
+        model=EMBEDDING_MODEL_NAME,
+        input=texts,
+        dimensions=EMBEDDING_DIMENSIONS,
+    )
+    return [item.embedding for item in response.data]
+
+
+def _get_embedding(text: str) -> list[float]:
+    """Get embedding for a single text."""
+    return _get_embeddings([text])[0]
 
 
 def _get_chroma_client():
     global _chroma_client
     if _chroma_client is None:
         logger.info(f"Initializing ChromaDB at: {CHROMA_PERSIST_DIR}")
-        _chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        import os
+        os.makedirs(CHROMA_PERSIST_DIR, exist_ok=True)
+        try:
+            _chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+        except Exception as e:
+            logger.warning(f"ChromaDB init failed ({e}), resetting data directory...")
+            import shutil
+            shutil.rmtree(CHROMA_PERSIST_DIR, ignore_errors=True)
+            os.makedirs(CHROMA_PERSIST_DIR, exist_ok=True)
+            _chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+            logger.info("ChromaDB re-initialized with fresh directory")
     return _chroma_client
 
 
@@ -83,14 +112,14 @@ def deduplicate_items(state: NewsletterState) -> dict:
 
     logger.info(f"Deduplicating {len(raw_items)} items (threshold={DEDUP_SIMILARITY_THRESHOLD})")
 
-    model = _get_embedding_model()
     collection = _get_collection()
     history_count = collection.count()
     logger.info(f"ChromaDB history contains {history_count} previously published articles")
 
-    # Generate embeddings for all new items
+    # Generate embeddings for all new items via OpenAI API (single batch call)
     texts = [_make_text(item) for item in raw_items]
-    embeddings = model.encode(texts, show_progress_bar=False).tolist()
+    logger.info(f"Generating embeddings for {len(texts)} items via OpenAI {EMBEDDING_MODEL_NAME}")
+    embeddings = _get_embeddings(texts)
 
     # Layer 1: Cross-day dedup against history
     cross_day_dupes = 0
@@ -191,12 +220,11 @@ def archive_published_items(state: NewsletterState) -> dict:
 
     logger.info(f"Archiving {len(classified_items)} published items to ChromaDB")
 
-    model = _get_embedding_model()
     collection = _get_collection()
 
     ids = []
     documents = []
-    embeddings_list = []
+    texts_to_embed = []
     metadatas = []
 
     for item in classified_items:
@@ -207,11 +235,10 @@ def archive_published_items(state: NewsletterState) -> dict:
             continue
 
         text = _make_text(item)
-        embedding = model.encode(text, show_progress_bar=False).tolist()
 
         ids.append(item_id)
         documents.append(text[:5000])
-        embeddings_list.append(embedding)
+        texts_to_embed.append(text)
         metadatas.append({
             "title": item.get("title", "")[:200],
             "url": item.get("url", ""),
@@ -222,6 +249,8 @@ def archive_published_items(state: NewsletterState) -> dict:
         })
 
     if ids:
+        # Batch embed all new items in a single API call
+        embeddings_list = _get_embeddings(texts_to_embed)
         collection.add(
             ids=ids,
             documents=documents,

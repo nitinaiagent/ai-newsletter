@@ -2,8 +2,22 @@
 Streamlit App - Manual trigger and viewer for The AI Pulse newsletter.
 Run with: streamlit run app.py
 """
-import streamlit as st
 import os
+os.environ["TRANSFORMERS_VERBOSITY"] = "error"
+os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+import logging
+logging.getLogger("transformers").setLevel(logging.ERROR)
+logging.getLogger("sentence_transformers").setLevel(logging.ERROR)
+
+import streamlit as st
 import glob
 from datetime import datetime, timezone
 
@@ -13,6 +27,20 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+# --- Cache heavy imports so they only load ONCE across reruns ---
+@st.cache_resource(show_spinner=False)
+def _load_dedup_module():
+    """Lazy-load the dedup module (triggers PyTorch/sentence-transformers load)."""
+    from nodes.dedup import get_archive_stats, clear_archive, _get_collection
+    return get_archive_stats, clear_archive, _get_collection
+
+@st.cache_resource(show_spinner=False)
+def _load_pipeline():
+    """Lazy-load the pipeline builder."""
+    from pipeline import build_newsletter_graph
+    return build_newsletter_graph
+
 
 st.markdown("""
 <style>
@@ -64,7 +92,7 @@ with st.sidebar:
     st.markdown("---")
     st.subheader("Archive (ChromaDB)")
     try:
-        from nodes.dedup import get_archive_stats, clear_archive
+        get_archive_stats, clear_archive, _ = _load_dedup_module()
         archive_stats = get_archive_stats()
         if archive_stats["status"] == "active":
             st.metric("Articles in DB", archive_stats["total_articles"])
@@ -107,7 +135,8 @@ with tab_generate:
             st.error("An LLM API key is required. Set OPENAI_API_KEY or ANTHROPIC_API_KEY.")
             st.stop()
 
-        from pipeline import build_newsletter_graph
+        with st.spinner("Loading pipeline (first run may take a moment)..."):
+            build_newsletter_graph = _load_pipeline()
 
         graph = build_newsletter_graph()
         initial_state = {
@@ -133,11 +162,13 @@ with tab_generate:
             "archive": ("Archiving to ChromaDB...", 95),
         }
 
-        final_state = None
+        accumulated_state = {}
         all_stats = {}
         try:
             for event in graph.stream(initial_state, stream_mode="updates"):
                 for node_name, node_output in event.items():
+                    # Merge each node's output into accumulated state
+                    accumulated_state.update(node_output)
                     if node_name in step_names:
                         label, pct = step_names[node_name]
                         progress_bar.progress(pct, text=label)
@@ -154,8 +185,8 @@ with tab_generate:
                                 )
                     if "stats" in node_output:
                         all_stats.update(node_output["stats"])
-                    final_state = node_output
             progress_bar.progress(100, text="Done!")
+            final_state = accumulated_state
         except Exception as e:
             st.error(f"Pipeline failed: {str(e)}")
             st.exception(e)
@@ -237,7 +268,7 @@ with tab_archive:
     st.write("Browse all articles in the persistent vector database. "
              "These will be detected as duplicates in future runs.")
     try:
-        from nodes.dedup import _get_collection
+        _, _, _get_collection = _load_dedup_module()
         collection = _get_collection()
         total = collection.count()
         if total > 0:
